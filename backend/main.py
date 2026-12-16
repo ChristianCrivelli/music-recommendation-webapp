@@ -624,7 +624,7 @@ def browse(
 
 
 @app.get("/api/recommend", response_model=RecommendResponse)
-def recommend(title: str, n: int = 5, artist: Optional[str] = None):
+def recommend(title: str, n: int = 5, artist: Optional[str] = None, visitor_id: Optional[str] = None):
     df, feature_matrix = get_cache()
 
     matches = df[df["title"].str.lower() == title.strip().lower()]
@@ -738,6 +738,12 @@ def recommend(title: str, n: int = 5, artist: Optional[str] = None):
         for _, row in results.iterrows()
     ]
 
+    # Defensive truncation, not a hard validation error (same MAX_VISITOR_ID_LEN
+    # used by /api/rate-album below) -- an over-length or malformed visitor_id
+    # should never be a reason to fail an otherwise-successful recommendation;
+    # it's purely best-effort usage telemetry (see _log_recommendation).
+    clean_visitor_id = (visitor_id or "").strip()[:MAX_VISITOR_ID_LEN] or None
+
     _log_recommendation(
         query_text=title,
         query_artist_hint=artist,
@@ -746,6 +752,7 @@ def recommend(title: str, n: int = 5, artist: Optional[str] = None):
         matched_title=matched_row["title"],
         result_album_ids=[r.id for r in recs],
         result_similarities=[r.similarity for r in recs],
+        visitor_id=clean_visitor_id,
     )
 
     return RecommendResponse(
@@ -764,6 +771,7 @@ def _log_recommendation(
     matched_title: str,
     result_album_ids: list,
     result_similarities: list,
+    visitor_id: Optional[str] = None,
 ) -> None:
     """Best-effort usage logging for a successful /api/recommend match,
     into a dedicated recommend_logs table — insert-only RLS, same pattern
@@ -779,6 +787,17 @@ def _log_recommendation(
     depend on. Migration to create recommend_logs is in
     config/queries/recommend_logs_migration.sql — run once, manually
     (schema changes aren't made by this service).
+
+    visitor_id (added 2026-12-16, config/queries/
+    recommend_logs_visitor_id_migration.sql — claude/beyond-accuracy-
+    metrics-proposal-2026-12-14.md item 7): the same client-generated
+    localStorage id /api/rate-album already uses, so a recommendation can
+    eventually be joined against listener_ratings to ask "did a visitor
+    who got THIS recommendation later rate the album it recommended" —
+    the join Trust/Serendipity/Novelty all need and none of them had
+    before this column existed. Optional and best-effort like everything
+    else in this function: a missing visitor_id just means that one row
+    can't be joined later, never a reason to drop the row.
 
     Never raises: a logging failure (migration not yet applied, a
     transient Supabase hiccup, anything) must never break a real
@@ -797,6 +816,7 @@ def _log_recommendation(
             "matched_title": matched_title,
             "result_album_ids": result_album_ids,
             "result_similarities": result_similarities,
+            "visitor_id": visitor_id,
         }).execute()
     except Exception as e:
         print(f"Warning: recommend_logs insert failed (non-fatal, logging only): {e}")

@@ -31,12 +31,33 @@ is the single biggest driver of recommendation quality in this library):
     mean pairwise cosine similarity among the N recommended albums,
     TOP_N_FOR_DIVERSITY below) — low ILD means a query's results tend to
     be near-duplicates of each other, not just of the query itself.
-Plus one number for the whole run, not split by tagged/untagged (it's a
-property of the library's reachability, not of any one query):
+Plus two numbers for the whole run, not split by tagged/untagged (they're
+properties of the library's reachability, not of any one query) — both
+added 2026-12-16 per claude/beyond-accuracy-metrics-proposal-2026-12-14.md,
+extending catalog_coverage's binary yes/no with the distributional half the
+Handbook's coverage/diversity chapter actually asks for:
   - catalog_coverage: the fraction of the library that shows up in ANY
     query's top-N list across this whole run — a rough proxy for "is the
     long tail reachable at all," or whether the same handful of albums
     just keep winning every query.
+  - recommendation_gini / recommendation_entropy: coverage alone can't
+    distinguish "every album gets recommended about equally often" from
+    "90% of recommendation slots go to the same 20 perennial favorites" —
+    both would show the same coverage % if the uncovered fraction matches.
+    Gini (0 = perfectly even, 1 = one album soaks up every recommendation)
+    and Shannon entropy (0 = same, up to log(n) = perfectly even) are the
+    Handbook's two standard ways to measure that unevenness directly, over
+    how many times EVERY album in the library — including the ones never
+    recommended at all — shows up across every query's top-N.
+
+── Cold start, reframed (claude/beyond-accuracy-metrics-proposal-2026-12-14.md) ──
+This recommender has no user-cold-start problem the way a collaborative
+filter does (every album gets a rating at ingestion, never a blank slate).
+The real analog here is CONTENT cold start: an album with no tags yet has
+no usable signal for this scoring approach, which is exactly what the
+has_tags split below already measures and has measured since this script
+was first written. Nothing new to build for this property — just naming
+what already exists.
 
 ── Goal (Building Intelligent Systems ch. 4's three-part test — states
 the outcome, is achievable, is measurable with what already exists) ──
@@ -219,34 +240,92 @@ def topn_indices(df, feature_matrix, idx, n=TOP_N_FOR_DIVERSITY):
 
 
 def intra_list_diversity(feature_matrix, result_indices):
-    """1 - mean pairwise cosine similarity among a result list's own
-    feature vectors — the standard ILD metric (Recommender Systems
-    Handbook's novelty/diversity chapter). 0.0 means every result in the
-    list is identical to every other; higher means the list spans more
-    ground rather than being five variations on one theme. Undefined
+    """1 - pairwise cosine similarity among a result list's own feature
+    vectors — the standard ILD metric (Recommender Systems Handbook's
+    novelty/diversity chapter). Returns mean/min/max over all pairs, not
+    just the mean (added 2026-12-16, per
+    claude/beyond-accuracy-metrics-proposal-2026-12-14.md): a query whose
+    top-N has a high MEAN ILD can still be hiding one near-duplicate pair
+    (a low MIN ILD) — a different, more specific failure than a list
+    that's uniformly similar throughout, and the mean alone can't tell
+    them apart. 0.0 for a pair means those two albums are identical by
+    this feature matrix; higher means they span more ground. Undefined
     (None) for a list of fewer than 2 albums — nothing to pair up."""
     if len(result_indices) < 2:
         return None
     vectors = feature_matrix[result_indices]
     sims = cosine_similarity(vectors)
     n = len(result_indices)
-    # Mean of the OFF-diagonal entries only (upper triangle, k=1) — the
-    # diagonal is each album against itself (similarity 1.0 by
-    # definition) and would just dilute the real pairwise comparisons.
+    # OFF-diagonal entries only (upper triangle, k=1) — the diagonal is
+    # each album against itself (similarity 1.0 by definition) and would
+    # just dilute the real pairwise comparisons.
     off_diagonal = sims[np.triu_indices(n, k=1)]
-    return 1.0 - float(off_diagonal.mean())
+    distances = 1.0 - off_diagonal
+    return {
+        "mean": float(distances.mean()),
+        "min": float(distances.min()),
+        "max": float(distances.max()),
+    }
+
+
+def gini_coefficient(frequencies):
+    """Gini index over a recommendation-frequency distribution (Recommender
+    Systems Handbook's coverage/diversity chapter) — 0.0 means every album
+    gets recommended equally often across the whole run, 1.0 means a
+    single album soaks up every recommendation slot. `frequencies` must
+    include EVERY album in the library, even ones recommended zero times
+    — dropping those would hide exactly the long-tail-unreachable pattern
+    this metric exists to catch. Formula: G = 1/(n-1) * sum((2j-n-1)*p_j)
+    over values sorted ascending, j=1..n, p_j = that album's share of all
+    recommendation slots handed out this run."""
+    x = np.sort(np.asarray(frequencies, dtype=float))
+    n = len(x)
+    total = x.sum()
+    if n <= 1 or total == 0:
+        return 0.0
+    p = x / total
+    j = np.arange(1, n + 1)
+    return float(np.sum((2 * j - n - 1) * p) / (n - 1))
+
+
+def shannon_entropy(frequencies):
+    """Shannon entropy over the same recommendation-frequency distribution
+    as gini_coefficient — 0.0 if one album gets every slot, log(n) if
+    every album in the library gets an exactly equal share. Reported
+    alongside Gini rather than instead of it: they agree on the extremes
+    but can rank middling distributions differently, and the Handbook
+    lists both as valid rather than picking one."""
+    x = np.asarray(frequencies, dtype=float)
+    total = x.sum()
+    if total == 0:
+        return 0.0
+    p = x[x > 0] / total
+    return float(-np.sum(p * np.log(p)))
 
 
 def run_report(df, feature_matrix):
     has_tags = df["tags"].apply(len) > 0
 
     rows = []
-    all_recommended = set()
+    # Frequency of EVERY album in the library showing up in ANY query's
+    # top-N, across the whole run — starts at 0 for every album (not just
+    # the ones that end up recommended) because gini_coefficient/
+    # shannon_entropy both need the never-recommended albums counted too.
+    rec_frequency = {idx: 0 for idx in df.index}
+    worst_min_ild = None  # (min_ild_value, query_idx) — the single closest near-duplicate pair seen this run
+
     for idx in df.index:
         row = top1_recommendation(df, feature_matrix, idx)
         result_indices = topn_indices(df, feature_matrix, idx)
-        row["ild"] = intra_list_diversity(feature_matrix, result_indices)
-        all_recommended.update(result_indices)
+        ild = intra_list_diversity(feature_matrix, result_indices)
+        if ild is None:
+            row["ild_mean"] = row["ild_min"] = row["ild_max"] = None
+        else:
+            row["ild_mean"], row["ild_min"], row["ild_max"] = ild["mean"], ild["min"], ild["max"]
+            if worst_min_ild is None or ild["min"] < worst_min_ild[0]:
+                worst_min_ild = (ild["min"], idx)
+        for result_idx in result_indices:
+            rec_frequency[result_idx] += 1
         rows.append(row)
 
     report = pd.DataFrame(rows)
@@ -259,18 +338,35 @@ def run_report(df, feature_matrix):
         print(f"    same_artist_top1_rate:      {subset['same_artist'].mean():.1%}")
         print(f"    zero_tag_overlap_top1_rate: {(subset['tag_overlap'] == 0).mean():.1%}")
         print(f"    mean_similarity:            {subset['similarity'].mean():.3f}")
-        ild_values = subset["ild"].dropna()
-        if not ild_values.empty:
-            print(f"    mean_ild (top-{TOP_N_FOR_DIVERSITY}):           {ild_values.mean():.3f}")
+        ild_mean_values = subset["ild_mean"].dropna()
+        if not ild_mean_values.empty:
+            print(f"    mean_ild (top-{TOP_N_FOR_DIVERSITY}):           {ild_mean_values.mean():.3f}  "
+                  f"[avg min_ild {subset['ild_min'].dropna().mean():.3f}, "
+                  f"avg max_ild {subset['ild_max'].dropna().mean():.3f}]")
 
     print(f"Library: {len(df)} albums ({has_tags.sum()} tagged, {(~has_tags).sum()} untagged)\n")
     summarize(report, "all")
     summarize(report[report["has_tags"]], "tagged only")
     summarize(report[~report["has_tags"]], "untagged only")
 
+    if worst_min_ild is not None:
+        worst_value, worst_query_idx = worst_min_ild
+        print(f"\n  worst min_ild this run: {worst_value:.3f} "
+              f"(closest near-duplicate pair in {df.loc[worst_query_idx, 'title']!r}'s top-{TOP_N_FOR_DIVERSITY})")
+
+    all_recommended = {idx for idx, freq in rec_frequency.items() if freq > 0}
     coverage = len(all_recommended) / len(df) if len(df) else 0.0
+    freq_array = np.array(list(rec_frequency.values()))
+    gini = gini_coefficient(freq_array)
+    entropy = shannon_entropy(freq_array)
+    max_entropy = float(np.log(len(df))) if len(df) > 1 else 0.0
+
     print(f"\n  catalog_coverage (any query's top-{TOP_N_FOR_DIVERSITY}): {coverage:.1%} "
           f"({len(all_recommended)}/{len(df)} albums ever recommended)")
+    print(f"  recommendation_gini (0=equal, 1=one album dominates): {gini:.3f}")
+    if max_entropy:
+        print(f"  recommendation_entropy: {entropy:.3f} / max {max_entropy:.3f} "
+              f"({entropy / max_entropy:.1%} of max — closer to 100% is more even)")
 
 
 def main():

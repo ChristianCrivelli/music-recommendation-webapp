@@ -995,15 +995,17 @@
   let titlesLoaded = false;
   let selectedArtistHint = null;  // set when a suggestion is clicked, to disambiguate duplicate titles
 
-  // Render's free tier spins down after 15 min idle — the first request can
-  // take 30-60s to wake it back up. Retry a few times with backoff instead
-  // of failing silently on the first attempt.
+  // Render's free tier spins down after 15 min idle — a cold start measured
+  // ~70-90s live on 2026-11-11 (keep_alive.yml pings every 10 min specifically
+  // to avoid this, so it should be rare in practice — this is the fallback for
+  // when that hasn't run yet, or the very first visit after a deploy). Retry a
+  // few times with backoff instead of failing silently on the first attempt.
   async function loadTitles(attempt = 1) {
     if (API_BASE.includes('your-backend')) {
       setStatus('Backend URL not set yet — edit API_BASE at the top of the <script> tag in index.html.', true);
       return;
     }
-    if (attempt === 1) setStatus('Waking up the library…');
+    if (attempt === 1) setStatus('Waking up the library — this can take up to about 90 seconds if it’s been quiet for a while, hang tight…');
     try {
       const res = await fetch(`${API_BASE}/api/albums`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1091,6 +1093,11 @@
     try {
       let url = `${API_BASE}/api/recommend?title=${encodeURIComponent(title)}&n=6`;
       if (artistHint) url += `&artist=${encodeURIComponent(artistHint)}`;
+      // Beyond-accuracy proposal item 7: same visitor id /api/rate-album already
+      // sends, so a recommendation can later be joined to whether this visitor
+      // went on to rate the album it recommended. Best-effort on the backend --
+      // never blocks a search if this is somehow missing.
+      url += `&visitor_id=${encodeURIComponent(getVisitorId())}`;
 
       const res = await fetch(url);
       if (!res.ok) throw new Error('Request failed');
